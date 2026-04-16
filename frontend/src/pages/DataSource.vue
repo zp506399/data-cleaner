@@ -16,12 +16,12 @@
           :auto-upload="false"
           :on-change="handleFileChange"
           :limit="1"
-          accept=".xlsx,.xls,.csv"
+          accept=".xlsx,.xlsm,.csv"
         >
           <el-icon class="el-icon--upload"><UploadFilled /></el-icon>
           <div class="el-upload__text">拖拽文件到此处，或 <em>点击上传</em></div>
           <template #tip>
-            <div class="el-upload__tip">支持 .xlsx / .xls / .csv 格式，最大 50MB</div>
+            <div class="el-upload__tip">支持 .xlsx / .xlsm / .csv 格式，最大 50MB</div>
           </template>
         </el-upload>
         <el-button type="primary" @click="handleUpload" :loading="uploading" style="margin-top: 16px">

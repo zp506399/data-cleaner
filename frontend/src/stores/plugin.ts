@@ -9,7 +9,9 @@ export const usePluginStore = defineStore('plugin', () => {
   async function fetchPlugins() {
     loading.value = true
     try {
-      plugins.value = await getPlugins() as any
+      plugins.value = await getPlugins()
+    } catch {
+      plugins.value = []
     } finally {
       loading.value = false
     }

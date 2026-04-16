@@ -37,7 +37,7 @@ def upload_file(
     # 检查文件扩展名
     filename = file.filename or "unknown"
     ext = os.path.splitext(filename)[1].lower()
-    if ext not in (".xlsx", ".xls", ".csv", ".txt", ".tsv"):
+    if ext not in (".xlsx", ".xlsm", ".csv", ".txt", ".tsv"):
         raise HTTPException(status_code=400, detail=f"不支持的文件格式: {ext}")
 
     # 保存文件 — 使用 UUID 生成安全文件名，防止路径遍历
@@ -68,7 +68,7 @@ def upload_file(
             f.write(chunk)
 
     # 确定数据源类型
-    source_type = "excel" if ext in (".xlsx", ".xls") else "csv"
+    source_type = "excel" if ext in (".xlsx", ".xlsm") else "csv"
 
     # 读取预览数据
     preview_data = []

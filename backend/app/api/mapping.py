@@ -1,9 +1,9 @@
 """
 DataScrub 字段映射 API
-字段映射与插件绑定的 CRUD
 """
-import logging
-from typing import List, Optional
+
+import re
+from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
@@ -15,20 +15,49 @@ from ..schemas.mapping import (
     MappingResponse,
     PluginBindingCreate,
     PluginBindingResponse,
+    TaskMappingsReplaceRequest,
 )
-
-logger = logging.getLogger(__name__)
+from ..services.datasource import create_datasource
+from ..utils.crypto import decrypt_config
 
 router = APIRouter(prefix="/api/mappings", tags=["字段映射"])
 
 
-# ------------------------------------------------------------------
-# 创建字段映射（含插件绑定）
-# ------------------------------------------------------------------
+def _normalize_db_field(header: str) -> str:
+    normalized = re.sub(r"[^0-9a-zA-Z\u4e00-\u9fff]+", "_", header.strip())
+    normalized = re.sub(r"_+", "_", normalized).strip("_").lower()
+    return normalized or "field"
+
+
+def _serialize_binding(binding: PluginBinding) -> dict[str, Any]:
+    return {
+        "id": binding.id,
+        "mapping_id": binding.mapping_id,
+        "plugin_name": binding.plugin_name,
+        "is_required": binding.is_required,
+        "fail_action": binding.fail_action,
+        "plugin_params": binding.plugin_params or {},
+        "sort_order": binding.sort_order,
+    }
+
+
+def _serialize_mapping(mapping: FieldMapping) -> dict[str, Any]:
+    bindings = sorted(mapping.plugin_bindings or [], key=lambda item: item.sort_order)
+    serialized_bindings = [_serialize_binding(binding) for binding in bindings]
+    return {
+        "id": mapping.id,
+        "task_id": mapping.task_id,
+        "excel_header": mapping.excel_header,
+        "db_field": mapping.db_field,
+        "is_core": mapping.is_core,
+        "sort_order": mapping.sort_order,
+        "plugin_bindings": serialized_bindings,
+        "plugins": serialized_bindings,
+    }
+
 
 @router.post("", response_model=MappingResponse, status_code=201)
 def create_mapping(body: MappingCreate, db: Session = Depends(get_db)):
-    """创建字段映射（可同时创建插件绑定）"""
     mapping = FieldMapping(
         task_id=body.task_id,
         excel_header=body.excel_header,
@@ -37,78 +66,103 @@ def create_mapping(body: MappingCreate, db: Session = Depends(get_db)):
         sort_order=body.sort_order,
     )
     db.add(mapping)
-    db.flush()  # 获取 mapping.id
+    db.flush()
 
-    for pb in body.plugins:
-        binding = PluginBinding(
-            mapping_id=mapping.id,
-            plugin_name=pb.plugin_name,
-            is_required=pb.is_required,
-            fail_action=pb.fail_action,
-            plugin_params=pb.plugin_params,
-            sort_order=pb.sort_order,
+    for item in body.plugins:
+        db.add(
+            PluginBinding(
+                mapping_id=mapping.id,
+                plugin_name=item.plugin_name,
+                is_required=item.is_required,
+                fail_action=item.fail_action,
+                plugin_params=item.plugin_params,
+                sort_order=item.sort_order,
+            )
         )
-        db.add(binding)
 
     db.commit()
     db.refresh(mapping)
     return mapping
 
 
-# ------------------------------------------------------------------
-# 批量创建字段映射
-# ------------------------------------------------------------------
-
 @router.post("/batch", status_code=201)
 def batch_create_mappings(
-    task_id: int = Query(..., description="任务ID"),
-    mappings: List[MappingCreate] = [],
+    task_id: int = Query(..., description="任务 ID"),
+    mappings: list[MappingCreate] = [],
     db: Session = Depends(get_db),
 ):
-    """批量创建字段映射"""
     task = db.query(CleanTask).filter(CleanTask.id == task_id).first()
     if not task:
         raise HTTPException(status_code=404, detail="任务不存在")
 
-    results = []
-    for m in mappings:
+    created_ids = []
+    for item in mappings:
         mapping = FieldMapping(
             task_id=task_id,
-            excel_header=m.excel_header,
-            db_field=m.db_field,
-            is_core=m.is_core,
-            sort_order=m.sort_order,
+            excel_header=item.excel_header,
+            db_field=item.db_field,
+            is_core=item.is_core,
+            sort_order=item.sort_order,
+        )
+        db.add(mapping)
+        db.flush()
+        created_ids.append(mapping.id)
+
+        for plugin in item.plugins:
+            db.add(
+                PluginBinding(
+                    mapping_id=mapping.id,
+                    plugin_name=plugin.plugin_name,
+                    is_required=plugin.is_required,
+                    fail_action=plugin.fail_action,
+                    plugin_params=plugin.plugin_params,
+                    sort_order=plugin.sort_order,
+                )
+            )
+
+    db.commit()
+    return {"task_id": task_id, "created_count": len(created_ids), "mapping_ids": created_ids}
+
+
+@router.put("/task/{task_id}")
+def replace_task_mappings(
+    task_id: int,
+    body: TaskMappingsReplaceRequest,
+    db: Session = Depends(get_db),
+):
+    task = db.query(CleanTask).filter(CleanTask.id == task_id).first()
+    if not task:
+        raise HTTPException(status_code=404, detail="任务不存在")
+
+    existing_mappings = db.query(FieldMapping).filter(FieldMapping.task_id == task_id).all()
+    for mapping in existing_mappings:
+        db.delete(mapping)
+    db.flush()
+
+    for index, item in enumerate(body.mappings):
+        mapping = FieldMapping(
+            task_id=task_id,
+            excel_header=item.excel_header,
+            db_field=item.db_field,
+            is_core=item.is_core,
+            sort_order=index,
         )
         db.add(mapping)
         db.flush()
 
-        for pb in m.plugins:
-            binding = PluginBinding(
-                mapping_id=mapping.id,
-                plugin_name=pb.plugin_name,
-                is_required=pb.is_required,
-                fail_action=pb.fail_action,
-                plugin_params=pb.plugin_params,
-                sort_order=pb.sort_order,
+        for plugin_index, plugin in enumerate(item.plugins):
+            db.add(
+                PluginBinding(
+                    mapping_id=mapping.id,
+                    plugin_name=plugin.plugin_name,
+                    is_required=plugin.is_required,
+                    fail_action=plugin.fail_action,
+                    plugin_params=plugin.plugin_params,
+                    sort_order=plugin_index,
+                )
             )
-            db.add(binding)
-
-        results.append(mapping.id)
 
     db.commit()
-    return {"task_id": task_id, "created_count": len(results), "mapping_ids": results}
-
-
-# ------------------------------------------------------------------
-# 获取任务的字段映射列表
-# ------------------------------------------------------------------
-
-@router.get("/task/{task_id}", response_model=List[MappingResponse])
-def list_mappings(task_id: int, db: Session = Depends(get_db)):
-    """获取任务的所有字段映射"""
-    task = db.query(CleanTask).filter(CleanTask.id == task_id).first()
-    if not task:
-        raise HTTPException(status_code=404, detail="任务不存在")
 
     mappings = (
         db.query(FieldMapping)
@@ -116,29 +170,83 @@ def list_mappings(task_id: int, db: Session = Depends(get_db)):
         .order_by(FieldMapping.sort_order)
         .all()
     )
-    return mappings
+    return {"task_id": task_id, "mappings": [_serialize_mapping(item) for item in mappings]}
 
 
-# ------------------------------------------------------------------
-# 获取单个字段映射
-# ------------------------------------------------------------------
+@router.get("/task/{task_id}", response_model=list[MappingResponse])
+def list_mappings(task_id: int, db: Session = Depends(get_db)):
+    task = db.query(CleanTask).filter(CleanTask.id == task_id).first()
+    if not task:
+        raise HTTPException(status_code=404, detail="任务不存在")
+
+    return (
+        db.query(FieldMapping)
+        .filter(FieldMapping.task_id == task_id)
+        .order_by(FieldMapping.sort_order)
+        .all()
+    )
+
+
+@router.post("/auto-suggest/{task_id}")
+def auto_suggest_mappings(task_id: int, db: Session = Depends(get_db)):
+    task = db.query(CleanTask).filter(CleanTask.id == task_id).first()
+    if not task:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    if not task.source_config:
+        raise HTTPException(status_code=400, detail="任务尚未配置数据源")
+
+    ds_type = {"excel": "excel", "csv": "csv", "database": "database"}.get(task.source_type)
+    if not ds_type:
+        raise HTTPException(status_code=400, detail=f"不支持的数据源类型: {task.source_type}")
+
+    try:
+        source_config = decrypt_config(task.source_config)
+        datasource = create_datasource(ds_type)
+        datasource.connect(source_config)
+        headers = datasource.get_headers()
+        datasource.close()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"读取数据源失败: {exc}")
+
+    current = (
+        db.query(FieldMapping)
+        .filter(FieldMapping.task_id == task_id)
+        .order_by(FieldMapping.sort_order)
+        .all()
+    )
+    current_by_header = {item.excel_header: item for item in current}
+
+    suggestions = []
+    for index, header in enumerate(headers):
+        existing = current_by_header.get(header)
+        if existing:
+            suggestions.append(_serialize_mapping(existing))
+            continue
+
+        suggestions.append(
+            {
+                "excel_header": header,
+                "db_field": _normalize_db_field(header),
+                "is_core": False,
+                "sort_order": index,
+                "plugin_bindings": [],
+                "plugins": [],
+            }
+        )
+
+    return {"task_id": task_id, "mappings": suggestions}
+
 
 @router.get("/{mapping_id}", response_model=MappingResponse)
 def get_mapping(mapping_id: int, db: Session = Depends(get_db)):
-    """获取字段映射详情"""
     mapping = db.query(FieldMapping).filter(FieldMapping.id == mapping_id).first()
     if not mapping:
         raise HTTPException(status_code=404, detail="字段映射不存在")
     return mapping
 
 
-# ------------------------------------------------------------------
-# 更新字段映射
-# ------------------------------------------------------------------
-
 @router.put("/{mapping_id}", response_model=MappingResponse)
 def update_mapping(mapping_id: int, body: MappingCreate, db: Session = Depends(get_db)):
-    """更新字段映射"""
     mapping = db.query(FieldMapping).filter(FieldMapping.id == mapping_id).first()
     if not mapping:
         raise HTTPException(status_code=404, detail="字段映射不存在")
@@ -153,13 +261,8 @@ def update_mapping(mapping_id: int, body: MappingCreate, db: Session = Depends(g
     return mapping
 
 
-# ------------------------------------------------------------------
-# 删除字段映射
-# ------------------------------------------------------------------
-
 @router.delete("/{mapping_id}", status_code=204)
 def delete_mapping(mapping_id: int, db: Session = Depends(get_db)):
-    """删除字段映射（及其插件绑定）"""
     mapping = db.query(FieldMapping).filter(FieldMapping.id == mapping_id).first()
     if not mapping:
         raise HTTPException(status_code=404, detail="字段映射不存在")
@@ -167,13 +270,8 @@ def delete_mapping(mapping_id: int, db: Session = Depends(get_db)):
     db.commit()
 
 
-# ------------------------------------------------------------------
-# 插件绑定 CRUD
-# ------------------------------------------------------------------
-
 @router.post("/{mapping_id}/bindings", response_model=PluginBindingResponse, status_code=201)
 def add_plugin_binding(mapping_id: int, body: PluginBindingCreate, db: Session = Depends(get_db)):
-    """为字段映射添加插件绑定"""
     mapping = db.query(FieldMapping).filter(FieldMapping.id == mapping_id).first()
     if not mapping:
         raise HTTPException(status_code=404, detail="字段映射不存在")
@@ -194,7 +292,6 @@ def add_plugin_binding(mapping_id: int, body: PluginBindingCreate, db: Session =
 
 @router.put("/bindings/{binding_id}", response_model=PluginBindingResponse)
 def update_plugin_binding(binding_id: int, body: PluginBindingCreate, db: Session = Depends(get_db)):
-    """更新插件绑定"""
     binding = db.query(PluginBinding).filter(PluginBinding.id == binding_id).first()
     if not binding:
         raise HTTPException(status_code=404, detail="插件绑定不存在")
@@ -212,7 +309,6 @@ def update_plugin_binding(binding_id: int, body: PluginBindingCreate, db: Sessio
 
 @router.delete("/bindings/{binding_id}", status_code=204)
 def delete_plugin_binding(binding_id: int, db: Session = Depends(get_db)):
-    """删除插件绑定"""
     binding = db.query(PluginBinding).filter(PluginBinding.id == binding_id).first()
     if not binding:
         raise HTTPException(status_code=404, detail="插件绑定不存在")

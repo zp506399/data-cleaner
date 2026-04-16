@@ -1,6 +1,12 @@
-from pydantic import BaseModel
-from typing import Optional, Any
 from datetime import datetime
+from typing import Optional
+
+from pydantic import BaseModel, ConfigDict, Field
+
+
+class DictionaryValue(BaseModel):
+    label: str
+    code: str
 
 
 class DictionaryCreate(BaseModel):
@@ -9,7 +15,7 @@ class DictionaryCreate(BaseModel):
     source: str = "manual"
     source_config: Optional[dict] = None
     version: str = "1.0.0"
-    fields: list[dict] = []
+    values: list[DictionaryValue] = Field(default_factory=list)
 
 
 class DictionaryResponse(BaseModel):
@@ -19,8 +25,8 @@ class DictionaryResponse(BaseModel):
     source: str
     source_config: Optional[dict] = None
     version: str
-    fields: list[dict]
+    values: list[DictionaryValue]
     created_at: datetime
     updated_at: datetime
 
-    model_config = {"from_attributes": True}
+    model_config = ConfigDict(from_attributes=True)

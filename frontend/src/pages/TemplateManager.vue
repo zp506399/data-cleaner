@@ -3,14 +3,20 @@
     <div class="page-header">
       <h2>配置模板</h2>
       <el-button type="primary" @click="showCreateDialog = true">
-        <el-icon><Plus /></el-icon> 新建模板
+        <el-icon><Plus /></el-icon>
+        新建模板
       </el-button>
     </div>
 
     <el-table :data="templates" v-loading="loading" stripe>
       <el-table-column prop="id" label="ID" width="80" />
       <el-table-column prop="name" label="模板名称" min-width="200" />
-      <el-table-column prop="description" label="描述" min-width="200" />
+      <el-table-column prop="description" label="描述" min-width="240" />
+      <el-table-column label="映射数" width="100">
+        <template #default="{ row }">
+          {{ row.config?.field_mappings?.length ?? row.config?.mappings?.length ?? 0 }}
+        </template>
+      </el-table-column>
       <el-table-column prop="updated_at" label="更新时间" width="180" />
       <el-table-column label="操作" width="200" fixed="right">
         <template #default="{ row }">
@@ -20,9 +26,8 @@
       </el-table-column>
     </el-table>
 
-    <el-empty v-if="!templates.length && !loading" description="暂无模板，可在清洗配置页面保存当前配置为模板" />
+    <el-empty v-if="!templates.length && !loading" description="暂无模板，可在清洗配置页保存当前配置为模板" />
 
-    <!-- 新建模板对话框 -->
     <el-dialog v-model="showCreateDialog" title="新建模板" width="500px">
       <el-form :model="templateForm" label-width="100px">
         <el-form-item label="模板名称" required>
@@ -41,21 +46,17 @@
 </template>
 
 <script setup lang="ts">
-import { ref, onMounted } from 'vue'
+import { onMounted, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Plus } from '@element-plus/icons-vue'
-import request from '@/api/request'
+import {
+  createTemplate,
+  deleteTemplate,
+  getTemplates,
+  type TemplateResponse,
+} from '@/api/template'
 
-interface Template {
-  id: number
-  name: string
-  description: string
-  config: Record<string, any>
-  created_at: string
-  updated_at: string
-}
-
-const templates = ref<Template[]>([])
+const templates = ref<TemplateResponse[]>([])
 const loading = ref(false)
 const showCreateDialog = ref(false)
 const templateForm = ref({ name: '', description: '' })
@@ -63,35 +64,44 @@ const templateForm = ref({ name: '', description: '' })
 async function fetchTemplates() {
   loading.value = true
   try {
-    templates.value = await request.get('/templates') as any
+    templates.value = await getTemplates() as TemplateResponse[]
   } finally {
     loading.value = false
   }
 }
 
 async function handleCreate() {
-  if (!templateForm.value.name) return ElMessage.warning('请输入模板名称')
-  await request.post('/templates', templateForm.value)
+  if (!templateForm.value.name) {
+    ElMessage.warning('请输入模板名称')
+    return
+  }
+
+  await createTemplate({
+    name: templateForm.value.name,
+    description: templateForm.value.description,
+    config: {},
+  })
   showCreateDialog.value = false
   templateForm.value = { name: '', description: '' }
-  ElMessage.success('创建成功')
-  fetchTemplates()
+  ElMessage.success('模板创建成功')
+  await fetchTemplates()
 }
 
-function handleApply(row: Template) {
-  // 将模板配置存储到 localStorage，清洗配置页面会读取
+function handleApply(row: TemplateResponse) {
   localStorage.setItem('datascrub_apply_template', JSON.stringify(row))
-  ElMessage.success(`模板 "${row.name}" 已应用，请在清洗配置页面查看`)
+  ElMessage.success(`模板 "${row.name}" 已加入待应用队列，请前往清洗配置页使用`)
 }
 
 async function handleDelete(id: number) {
   await ElMessageBox.confirm('确定删除该模板？', '确认')
-  await request.delete(`/templates/${id}`)
+  await deleteTemplate(id)
   ElMessage.success('删除成功')
-  fetchTemplates()
+  await fetchTemplates()
 }
 
-onMounted(() => fetchTemplates())
+onMounted(() => {
+  fetchTemplates()
+})
 </script>
 
 <style scoped>

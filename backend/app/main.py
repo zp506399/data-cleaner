@@ -3,7 +3,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from .config import UPLOAD_DIR, EXPORT_DIR, CORS_ORIGINS
 from .database import engine, Base
 from .models import *  # noqa
-from .api import task, datasource, mapping, dictionary, plugin, pipeline, export
+from .api import task, datasource, mapping, dictionary, plugin, pipeline, export, template
 import os
 
 app = FastAPI(title="DataScrub", version="1.0.0")
@@ -36,6 +36,7 @@ app.include_router(dictionary.router)
 app.include_router(plugin.router)
 app.include_router(pipeline.router)
 app.include_router(export.router)
+app.include_router(template.router)
 
 
 @app.get("/api/health")

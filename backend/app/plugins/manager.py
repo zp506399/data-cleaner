@@ -151,6 +151,7 @@ class PluginManager:
                 result=ValidateResult.FAIL,
                 message="校验失败(discard): 记录被弃用",
                 original_value=value,
+                should_discard=True,  # 必须设置此字段，否则 engine.py 无法识别丢弃动作
             )
 
         return final_output

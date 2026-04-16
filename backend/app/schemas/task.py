@@ -6,7 +6,7 @@ from datetime import datetime
 class TaskCreate(BaseModel):
     name: str = Field(..., min_length=1, max_length=200, description="任务名称")
     source_type: Literal["excel", "csv", "database"] = Field(..., description="数据源类型")
-    source_config: dict = {}
+    source_config: dict = Field(default_factory=dict)
     template_id: Optional[int] = None
 
 

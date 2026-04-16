@@ -1,12 +1,11 @@
-from pydantic import BaseModel
-from typing import Optional, Any
+from pydantic import BaseModel, Field
 
 
 class PluginBindingCreate(BaseModel):
     plugin_name: str
     is_required: bool = False
     fail_action: str = "nullify"
-    plugin_params: dict = {}
+    plugin_params: dict = Field(default_factory=dict)
     sort_order: int = 0
 
 
@@ -28,7 +27,15 @@ class MappingCreate(BaseModel):
     db_field: str
     is_core: bool = False
     sort_order: int = 0
-    plugins: list[PluginBindingCreate] = []
+    plugins: list[PluginBindingCreate] = Field(default_factory=list)
+
+
+class MappingUpsert(BaseModel):
+    excel_header: str
+    db_field: str
+    is_core: bool = False
+    sort_order: int = 0
+    plugins: list[PluginBindingCreate] = Field(default_factory=list)
 
 
 class MappingResponse(BaseModel):
@@ -38,6 +45,10 @@ class MappingResponse(BaseModel):
     db_field: str
     is_core: bool
     sort_order: int
-    plugin_bindings: list[PluginBindingResponse] = []
+    plugin_bindings: list[PluginBindingResponse] = Field(default_factory=list)
 
     model_config = {"from_attributes": True}
+
+
+class TaskMappingsReplaceRequest(BaseModel):
+    mappings: list[MappingUpsert] = Field(default_factory=list)

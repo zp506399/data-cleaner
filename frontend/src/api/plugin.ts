@@ -4,11 +4,24 @@ export interface PluginInfo {
   name: string
   description: string
   version: string
-  config_schema?: Record<string, any>
+  author?: string
+  params_schema?: Record<string, any>
 }
 
-export const getPlugins = () => request.get<PluginInfo[]>('/plugins')
-export const getPluginConfig = (name: string) => request.get(`/plugins/${name}/config`)
+interface PluginListResponse {
+  plugins?: PluginInfo[]
+}
+
+export async function getPlugins() {
+  const response = await request.get<any, PluginInfo[] | PluginListResponse>('/plugins')
+  return Array.isArray(response) ? response : response?.plugins ?? []
+}
+
+export async function getPluginConfig(name: string) {
+  const plugin = await request.get<any, PluginInfo>(`/plugins/${name}`)
+  return plugin?.params_schema ?? {}
+}
+
 export const uploadPlugin = (file: File) => {
   const formData = new FormData()
   formData.append('file', file)

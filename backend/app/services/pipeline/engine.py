@@ -145,6 +145,10 @@ class PipelineEngine:
         if task.source_config:
             task.source_config = decrypt_config(task.source_config)
 
+        task_clean_config = {}
+        if isinstance(task.source_config, dict):
+            task_clean_config = task.source_config.get("clean_config", {}) or {}
+
         # 加载字段映射
         field_mappings: List[FieldMapping] = (
             self._db.query(FieldMapping)
@@ -188,6 +192,14 @@ class PipelineEngine:
         else:
             common_fields = []
             id_strategies = []
+
+        task_common_fields = task_clean_config.get("common_fields")
+        if isinstance(task_common_fields, list):
+            common_fields = task_common_fields
+
+        task_id_strategies = task_clean_config.get("id_strategies")
+        if isinstance(task_id_strategies, list):
+            id_strategies = task_id_strategies
 
         ctx = PipelineContext(
             task_id=self.task_id,
@@ -257,7 +269,7 @@ class PipelineEngine:
     # ------------------------------------------------------------------
 
     def _stage_2_preprocess(self, ctx: PipelineContext) -> None:
-        """数据预处理 — 去空行、去重复表头、类型推断、统一空值"""
+        """数据预处理 — 去空行、去重复表头、去除不可见字符、类型推断、统一空值"""
         input_count = len(ctx.working_data)
         cleaned: List[Dict[str, Any]] = []
         discarded_count = 0
@@ -288,6 +300,9 @@ class PipelineEngine:
                 if self._is_empty(value):
                     cleaned_row[key] = None
                 else:
+                    # 去除不可见字符
+                    if isinstance(value, str):
+                        value = self._remove_invisible_chars(value)
                     # 类型推断: 尝试转换数值类型
                     cleaned_row[key] = self._infer_type(value)
 
@@ -494,26 +509,33 @@ class PipelineEngine:
     def _stage_6_common_fields(self, ctx: PipelineContext) -> None:
         """通用字段补充 — created_by, created_time, data_source 等"""
         input_count = len(ctx.working_data)
-        now = datetime.now(timezone.utc).isoformat()
+        # 使用友好的时间格式：2026-04-16 16:21:07
+        now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
         task = self._db.query(CleanTask).filter(CleanTask.id == self.task_id).first()
+        batch_id = f"batch_{self._generate_id('UUID_NO_DASH')}"
 
         for row in ctx.working_data:
             for field_conf in ctx.common_fields:
                 field_name = field_conf.get("field_name", "")
                 field_value = field_conf.get("value", "")
+                value_type = field_conf.get("value_type", "text")
 
                 if not field_name:
                     continue
 
                 # 支持占位符替换
-                if field_value == "$TIMESTAMP":
+                if value_type == "timestamp" or field_value == "$TIMESTAMP":
                     row[field_name] = now
-                elif field_value == "$TASK_ID":
+                elif value_type == "task_id" or field_value == "$TASK_ID":
                     row[field_name] = self.task_id
-                elif field_value == "$DATA_SOURCE":
+                elif value_type == "data_source" or field_value == "$DATA_SOURCE":
                     row[field_name] = task.source_type if task else ""
-                elif field_value == "$TASK_NAME":
+                elif value_type == "task_name" or field_value == "$TASK_NAME":
                     row[field_name] = task.name if task else ""
+                elif value_type == "batch_id" or field_value == "$BATCH_ID":
+                    row[field_name] = batch_id
+                elif value_type == "row_uuid" or field_value in {"$ROW_UUID", "$UUID"}:
+                    row[field_name] = self._generate_id("UUID_NO_DASH")
                 else:
                     row[field_name] = field_value
 
@@ -659,11 +681,21 @@ class PipelineEngine:
         try:
             task = self._db.query(CleanTask).filter(CleanTask.id == self.task_id).first()
             if task:
+                export_stage = result.stage_results.get("数据导出", {})
+                export_file = ""
+                if isinstance(export_stage, dict):
+                    export_file = export_stage.get("details", {}).get("output_file", "")
+
+                # 序列化 discarded_data，处理 datetime 等不可 JSON 序列化的对象
+                discarded_data = self._serialize_for_json(result.discarded_data)
+
                 task.result_summary = {
                     "total": result.total,
                     "valid_count": result.valid_count,
                     "discarded_count": result.discarded_count,
                     "field_nullified": result.field_nullified,
+                    "discarded_data": discarded_data,
+                    "export_file": export_file,
                     "stage_results": {
                         k: v.model_dump() if hasattr(v, "model_dump") else v
                         for k, v in result.stage_results.items()
@@ -673,6 +705,20 @@ class PipelineEngine:
         except Exception as e:
             logger.error(f"保存结果摘要失败: {e}")
             self._db.rollback()
+
+    def _serialize_for_json(self, obj: Any) -> Any:
+        """
+        递归序列化对象，处理 datetime 等不可 JSON 序列化的类型
+        """
+        if obj is None:
+            return None
+        if isinstance(obj, datetime):
+            return obj.isoformat()
+        if isinstance(obj, dict):
+            return {k: self._serialize_for_json(v) for k, v in obj.items()}
+        if isinstance(obj, (list, tuple)):
+            return [self._serialize_for_json(item) for item in obj]
+        return obj
 
     def _build_result(self, ctx: PipelineContext) -> PipelineResult:
         """从上下文构建最终结果"""
@@ -703,6 +749,40 @@ class PipelineEngine:
             discarded_count=len(ctx.discarded),
             stage_results=stage_results,
         )
+
+    @staticmethod
+    def _remove_invisible_chars(value: str) -> str:
+        """
+        去除字符串中的不可见字符
+
+        包括:
+        - 控制字符 (\\u0000-\\u001F, \\u007F-\\u009F)
+        - 零宽字符 (\\u200B-\\u200D, \\uFEFF)
+        - 不换行空格 (\\u00A0) 转为普通空格
+        - 其他 Unicode 格式字符
+        """
+        import re
+
+        # 先将不换行空格转为普通空格
+        value = value.replace("\u00A0", " ")
+
+        # 移除控制字符和其他不可见字符
+        # \u0000-\u001F: C0 控制字符
+        # \u007F: DEL
+        # \u0080-\u009F: C1 控制字符
+        # \u200B-\u200D: 零宽空格、零宽非连接符、零宽连接符
+        # \uFEFF: BOM / 零宽非断空格
+        # \u2028-\u2029: 行分隔符、段落分隔符
+        # \u200E-\u200F: 左右标记
+        invisible_pattern = re.compile(
+            r'[\u0000-\u001F\u007F-\u009F\u200B-\u200D\uFEFF\u2028-\u2029\u200E-\u200F]'
+        )
+        value = invisible_pattern.sub('', value)
+
+        # 去除首尾空白
+        value = value.strip()
+
+        return value
 
     @staticmethod
     def _is_empty(value: Any) -> bool:
