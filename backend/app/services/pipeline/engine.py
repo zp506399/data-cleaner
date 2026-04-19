@@ -1,6 +1,6 @@
 """
 DataScrub 清洗流水线执行引擎
-9 阶段串行执行: 导入→预处理→核心筛选→插件链→字典转换→通用字段→ID生成→字段映射→导出
+10 阶段串行执行: 导入→预处理→去重→核心筛选→插件链→字典转换→通用字段→ID生成→字段映射→导出
 """
 import logging
 import uuid
@@ -25,13 +25,14 @@ BATCH_SIZE = 1000
 STAGE_NAMES = {
     1: "数据源接入",
     2: "数据预处理",
-    3: "核心字段筛选",
-    4: "插件处理链",
-    5: "字典转换",
-    6: "通用字段补充",
-    7: "组件ID生成",
-    8: "字段映射",
-    9: "数据导出",
+    3: "去重处理",
+    4: "核心字段筛选",
+    5: "插件处理链",
+    6: "字典转换",
+    7: "通用字段补充",
+    8: "组件ID生成",
+    9: "字段映射",
+    10: "数据导出",
 }
 
 
@@ -72,17 +73,18 @@ class PipelineEngine:
             # 更新任务状态: draft → running
             self._update_task_status("running")
 
-            # 9 阶段串行执行
+            # 10 阶段串行执行
             stages = [
                 self._stage_1_import,
                 self._stage_2_preprocess,
-                self._stage_3_core_filter,
-                self._stage_4_plugin_chain,
-                self._stage_5_dict_transform,
-                self._stage_6_common_fields,
-                self._stage_7_id_generate,
-                self._stage_8_field_mapping,
-                self._stage_9_export,
+                self._stage_3_dedup,
+                self._stage_4_core_filter,
+                self._stage_5_plugin_chain,
+                self._stage_6_dict_transform,
+                self._stage_7_common_fields,
+                self._stage_8_id_generate,
+                self._stage_9_field_mapping,
+                self._stage_10_export,
             ]
 
             for idx, stage_fn in enumerate(stages, start=1):
@@ -171,27 +173,11 @@ class PipelineEngine:
             if bindings:
                 plugin_bindings[fm.excel_header] = bindings
 
-        # 加载字典配置
-        from app.models import DataDictionary
+        # 模板应用后会把配置快照写入任务；执行阶段只读取任务自身配置。
         dictionary_configs: Dict[str, Any] = {}
-        # 如果任务有模板，从模板加载字典配置
-        if task.template_id:
-            from app.models import ConfigTemplate
-            template = (
-                self._db.query(ConfigTemplate)
-                .filter(ConfigTemplate.id == task.template_id)
-                .first()
-            )
-            if template and template.config:
-                dictionary_configs = template.config.get("dictionary_configs", {})
-                common_fields = template.config.get("common_fields", [])
-                id_strategies = template.config.get("id_strategies", [])
-            else:
-                common_fields = []
-                id_strategies = []
-        else:
-            common_fields = []
-            id_strategies = []
+        common_fields = []
+        id_strategies = []
+        dedup_config = {}
 
         task_common_fields = task_clean_config.get("common_fields")
         if isinstance(task_common_fields, list):
@@ -201,6 +187,10 @@ class PipelineEngine:
         if isinstance(task_id_strategies, list):
             id_strategies = task_id_strategies
 
+        task_dedup_config = task_clean_config.get("dedup_config")
+        if isinstance(task_dedup_config, dict):
+            dedup_config = task_dedup_config
+
         ctx = PipelineContext(
             task_id=self.task_id,
             field_mappings=field_mappings,
@@ -208,6 +198,7 @@ class PipelineEngine:
             dictionary_configs=dictionary_configs,
             common_fields=common_fields,
             id_strategies=id_strategies,
+            dedup_config=dedup_config,
         )
         ctx.task = task  # 缓存 task 对象，避免 N+1 重复查询
         return ctx
@@ -322,10 +313,74 @@ class PipelineEngine:
         ))
 
     # ------------------------------------------------------------------
-    # 阶段 3: 核心字段筛选
+    # 阶段 3: 去重处理
     # ------------------------------------------------------------------
 
-    def _stage_3_core_filter(self, ctx: PipelineContext) -> None:
+    def _stage_3_dedup(self, ctx: PipelineContext) -> None:
+        """去重处理 — 根据指定字段组合去重"""
+        input_count = len(ctx.working_data)
+
+        dedup_config = ctx.dedup_config
+        if not dedup_config or not dedup_config.get("enabled"):
+            ctx.set_stage_result("去重处理", StageResult(
+                stage_name="去重处理",
+                input_count=input_count,
+                output_count=len(ctx.working_data),
+                discarded_count=0,
+                details={"enabled": False},
+            ))
+            return
+
+        key_fields = dedup_config.get("key_fields", [])
+        strategy = dedup_config.get("strategy", "keep_first")
+        null_key_action = dedup_config.get("null_key_action", "keep")
+
+        seen_keys: Dict[tuple, int] = {}
+        unique_rows: List[Dict[str, Any]] = []
+        duplicate_count = 0
+
+        for row in ctx.working_data:
+            key = tuple(row.get(f) for f in key_fields) if key_fields else tuple(row.values())
+
+            key_is_empty = all(v is None or (isinstance(v, str) and v.strip() == "") for v in key)
+
+            if key_is_empty:
+                if null_key_action == "discard":
+                    duplicate_count += 1
+                    ctx.add_discarded(row, "去重键为空", stage="去重处理")
+                else:
+                    unique_rows.append(row)
+                continue
+
+            if key in seen_keys:
+                duplicate_count += 1
+                if strategy == "keep_last":
+                    old_idx = seen_keys[key]
+                    unique_rows[old_idx] = row
+            else:
+                seen_keys[key] = len(unique_rows)
+                unique_rows.append(row)
+
+        ctx.working_data = unique_rows
+
+        ctx.set_stage_result("去重处理", StageResult(
+            stage_name="去重处理",
+            input_count=input_count,
+            output_count=len(ctx.working_data),
+            discarded_count=duplicate_count,
+            details={
+                "enabled": True,
+                "key_fields": key_fields if key_fields else ["all"],
+                "strategy": strategy,
+                "null_key_action": null_key_action,
+            },
+        ))
+
+    # ------------------------------------------------------------------
+    # 阶段 4: 核心字段筛选
+    # ------------------------------------------------------------------
+
+    def _stage_4_core_filter(self, ctx: PipelineContext) -> None:
         """核心字段筛选 — 检查 is_core=True 字段，值 None 或格式不符则弃用"""
         input_count = len(ctx.working_data)
         discarded_count = 0
@@ -380,10 +435,10 @@ class PipelineEngine:
         ))
 
     # ------------------------------------------------------------------
-    # 阶段 4: 插件处理链
+    # 阶段 5: 插件处理链
     # ------------------------------------------------------------------
 
-    def _stage_4_plugin_chain(self, ctx: PipelineContext) -> None:
+    def _stage_5_plugin_chain(self, ctx: PipelineContext) -> None:
         """插件处理链 — 按字段逐一执行绑定插件 (validate → process)"""
         input_count = len(ctx.working_data)
         discarded_count = 0
@@ -457,10 +512,10 @@ class PipelineEngine:
         ))
 
     # ------------------------------------------------------------------
-    # 阶段 5: 字典转换
+    # 阶段 6: 字典转换
     # ------------------------------------------------------------------
 
-    def _stage_5_dict_transform(self, ctx: PipelineContext) -> None:
+    def _stage_6_dict_transform(self, ctx: PipelineContext) -> None:
         """字典转换 — dict_transform 插件翻译显示值 → 编码值"""
         input_count = len(ctx.working_data)
         transformed_count = 0
@@ -503,10 +558,10 @@ class PipelineEngine:
         ))
 
     # ------------------------------------------------------------------
-    # 阶段 6: 通用字段补充
+    # 阶段 7: 通用字段补充
     # ------------------------------------------------------------------
 
-    def _stage_6_common_fields(self, ctx: PipelineContext) -> None:
+    def _stage_7_common_fields(self, ctx: PipelineContext) -> None:
         """通用字段补充 — created_by, created_time, data_source 等"""
         input_count = len(ctx.working_data)
         # 使用友好的时间格式：2026-04-16 16:21:07
@@ -548,10 +603,10 @@ class PipelineEngine:
         ))
 
     # ------------------------------------------------------------------
-    # 阶段 7: 组件ID生成
+    # 阶段 8: 组件ID生成
     # ------------------------------------------------------------------
 
-    def _stage_7_id_generate(self, ctx: PipelineContext) -> None:
+    def _stage_8_id_generate(self, ctx: PipelineContext) -> None:
         """组件ID生成 — UUID/UUID_NO_DASH/SNOWFLAKE/CUSTOM"""
         input_count = len(ctx.working_data)
 
@@ -573,10 +628,10 @@ class PipelineEngine:
         ))
 
     # ------------------------------------------------------------------
-    # 阶段 8: 字段映射
+    # 阶段 9: 字段映射
     # ------------------------------------------------------------------
 
-    def _stage_8_field_mapping(self, ctx: PipelineContext) -> None:
+    def _stage_9_field_mapping(self, ctx: PipelineContext) -> None:
         """字段映射 — Excel 表头 → 数据库字段名"""
         input_count = len(ctx.working_data)
 
@@ -614,10 +669,10 @@ class PipelineEngine:
         ))
 
     # ------------------------------------------------------------------
-    # 阶段 9: 数据导出
+    # 阶段 10: 数据导出
     # ------------------------------------------------------------------
 
-    def _stage_9_export(self, ctx: PipelineContext) -> None:
+    def _stage_10_export(self, ctx: PipelineContext) -> None:
         """数据导出 — 导出 Excel/CSV"""
         input_count = len(ctx.working_data)
         output_file = ""

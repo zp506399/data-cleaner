@@ -20,6 +20,7 @@ class PipelineContext:
         dictionary_configs: Optional[Dict[str, Any]] = None,
         common_fields: Optional[List[Dict[str, Any]]] = None,
         id_strategies: Optional[List[Dict[str, Any]]] = None,
+        dedup_config: Optional[Dict[str, Any]] = None,
     ):
         # 任务标识
         self.task_id: int = task_id
@@ -47,6 +48,9 @@ class PipelineContext:
 
         # ID 生成策略
         self.id_strategies: List[Dict[str, Any]] = id_strategies or []
+
+        # 去重配置
+        self.dedup_config: Dict[str, Any] = dedup_config or {}
 
         # 当前阶段 (0=未开始, 1~9=各阶段)
         self.current_stage: int = 0
@@ -79,7 +83,8 @@ class PipelineContext:
             6: "通用字段补充",
             7: "组件ID生成",
             8: "字段映射",
-            9: "数据导出",
+            9: "去重处理",
+            10: "数据导出",
         }
         return stage_names.get(self.current_stage, "未知阶段")
 

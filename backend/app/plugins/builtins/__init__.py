@@ -11,6 +11,7 @@ from .dict_transform import DictTransformPlugin
 from .address import AddressPlugin
 from .regex import RegexPlugin
 from .certificate_no import CertificateNoPlugin
+from .dedup import DedupPlugin
 
 __all__ = [
     "TrimPlugin",
@@ -23,4 +24,5 @@ __all__ = [
     "AddressPlugin",
     "RegexPlugin",
     "CertificateNoPlugin",
+    "DedupPlugin",
 ]
